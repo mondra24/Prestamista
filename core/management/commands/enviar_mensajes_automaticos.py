@@ -28,12 +28,14 @@ número personal no verificado (Baileys). Por eso cada envío exitoso o
 fallido espera un tiempo aleatorio antes de seguir con el próximo — ver
 PAUSA_MIN_SEGUNDOS / PAUSA_MAX_SEGUNDOS.
 
-Verificación de entrega: que el bridge devuelva "enviado" no alcanza (puede
-quedar con el relojito y no llegarle nunca al cliente). Al empezar cada
-corrida se le pregunta al bridge cómo quedó lo mandado hoy: si pasados
-MINUTOS_ESPERA_ENTREGA sigue "pendiente", se lo marca como fallido, se avisa
-a los administradores y se reintenta en esa misma corrida (con el tope de
-MAX_INTENTOS_FALLIDOS_POR_DIA).
+Verificación de entrega: al empezar cada corrida se le pregunta al bridge
+cómo quedó lo mandado hoy. Regla de oro: un mensaje que WhatsApp ya aceptó
+(tiene message_id) NUNCA se reenvía automáticamente. Si pasados
+MINUTOS_ESPERA_ENTREGA sigue "pendiente" se lo marca 'sin_confirmar' y se
+avisa a los administradores, pero no se reenvía: el estado "pendiente" puede
+quedar trabado aunque el mensaje sí haya llegado (el bridge pierde las
+confirmaciones al reconectarse), y reenviar le mandaba 2 o 3 veces el mismo
+aviso al cliente. Solo se reintenta si WhatsApp informa un error explícito.
 
 Opción --simular: no habla con el bridge para enviar ni escribe nada, solo
 muestra qué mensajes mandaría en este momento (sirve para probar en
@@ -65,7 +67,7 @@ MAX_INTENTOS_FALLIDOS_POR_DIA = 2
 # Un mensaje que sigue "pendiente" (sin que WhatsApp lo haya aceptado) pasado este
 # tiempo se da por no entregado. Los que ya tienen otro estado no se vuelven a consultar.
 MINUTOS_ESPERA_ENTREGA = 10
-ESTADOS_ENTREGA_FINALES = ('enviado', 'entregado', 'leido', 'desconocido', 'sin_entrega')
+ESTADOS_ENTREGA_FINALES = ('enviado', 'entregado', 'leido', 'desconocido', 'sin_entrega', 'sin_confirmar')
 
 URL_CONEXION_WHATSAPP = '/whatsapp/conexion/'
 
@@ -157,8 +159,10 @@ class Command(BaseCommand):
     def _verificar_entregas(self):
         """
         Consulta al bridge cómo quedaron los mensajes mandados hoy. Los que siguen
-        "pendientes" pasado el tiempo de espera se marcan como fallidos para que
-        esta misma corrida los reintente. Si el bridge no responde, no hace nada.
+        "pendientes" pasado el tiempo de espera se marcan 'sin_confirmar' (NO se
+        reenvían: pueden haber llegado igual) y se avisa a los administradores.
+        Solo un error explícito de WhatsApp se marca como fallido y se reintenta.
+        Si el bridge no responde, no hace nada.
         """
         limite = timezone.now() - timedelta(minutes=MINUTOS_ESPERA_ENTREGA)
         envios = EnvioWhatsApp.objects.filter(
@@ -166,7 +170,8 @@ class Command(BaseCommand):
             fecha_envio__lte=limite,
         ).exclude(message_id__isnull=True).exclude(message_id='').exclude(estado_entrega__in=ESTADOS_ENTREGA_FINALES)
 
-        sin_entregar = 0
+        sin_confirmar = 0
+        con_error = 0
         for envio in envios:
             try:
                 estado = whatsapp_bridge.obtener_estado_mensaje(envio.message_id)
@@ -175,19 +180,30 @@ class Command(BaseCommand):
             if estado is None:
                 envio.estado_entrega = 'desconocido'  # el bridge se reinició: no hay forma de saberlo
                 envio.save(update_fields=['estado_entrega'])
-            elif estado in ('pendiente', 'error'):
+            elif estado == 'pendiente':
+                envio.estado_entrega = 'sin_confirmar'
+                envio.error = (f'WhatsApp no confirmó la entrega pasados {MINUTOS_ESPERA_ENTREGA} minutos. '
+                               'Puede haber llegado igual: no se reenvía para no duplicarlo.')
+                envio.save(update_fields=['estado_entrega', 'error'])
+                sin_confirmar += 1
+            elif estado == 'error':
                 envio.exitoso = False
                 envio.estado_entrega = 'sin_entrega'
-                envio.error = f'No se entregó: WhatsApp lo dejó "{estado}" pasados {MINUTOS_ESPERA_ENTREGA} minutos'
+                envio.error = 'No se entregó: WhatsApp informó un error al enviarlo'
                 envio.save(update_fields=['exitoso', 'estado_entrega', 'error'])
-                sin_entregar += 1
+                con_error += 1
             else:
                 envio.estado_entrega = estado
                 envio.save(update_fields=['estado_entrega'])
 
-        if sin_entregar:
-            self.stdout.write(self.style.WARNING(f'{sin_entregar} mensaje(s) no se entregaron, se reintentan.'))
-            self._avisar_sin_entregar(sin_entregar)
+        if sin_confirmar:
+            self.stdout.write(self.style.WARNING(
+                f'{sin_confirmar} mensaje(s) sin confirmación de entrega (no se reenvían para no duplicar).'
+            ))
+            self._avisar_sin_confirmar(sin_confirmar)
+        if con_error:
+            self.stdout.write(self.style.WARNING(f'{con_error} mensaje(s) con error de WhatsApp, se reintentan.'))
+            self._avisar_sin_entregar(con_error)
 
     # ------------------------------------------------------------------ qué toca mandar
 
@@ -257,6 +273,15 @@ class Command(BaseCommand):
                     exitoso=True, message_id=message_id
                 )
                 enviados += 1
+            except whatsapp_bridge.WhatsAppBridgeTimeout as e:
+                # El bridge no contestó a tiempo: el mensaje pudo haber salido igual.
+                # Se registra como enviado sin confirmar para NO reenviarlo (duplicado).
+                EnvioWhatsApp.objects.create(
+                    cliente=cliente, cuota=cuota, tipo=tarea['tipo'], canal=EnvioWhatsApp.Canal.PERSONAL,
+                    exitoso=True, estado_entrega='sin_confirmar',
+                    error=f'El bridge no respondió a tiempo, puede haber salido igual: {e}'
+                )
+                enviados += 1
             except whatsapp_bridge.WhatsAppBridgeError as e:
                 if whatsapp_bridge.ERROR_NO_CONECTADO in str(e):
                     # Se cayó la sesión a mitad de la corrida: no es culpa del
@@ -302,10 +327,19 @@ class Command(BaseCommand):
             enlace=URL_CONEXION_WHATSAPP,
         )
 
+    def _avisar_sin_confirmar(self, cantidad):
+        self._notificar_una_vez_por_dia(
+            titulo='Mensajes de WhatsApp sin confirmación de entrega',
+            mensaje=f'{cantidad} mensaje(s) automático(s) no tienen confirmación de entrega todavía. '
+                    'Es probable que hayan llegado igual: NO se reenvían para no duplicarlos al cliente. '
+                    'Si se repite seguido, entrá a WhatsApp y volvé a vincular el QR.',
+            enlace=URL_CONEXION_WHATSAPP,
+        )
+
     def _avisar_sin_entregar(self, cantidad):
         self._notificar_una_vez_por_dia(
             titulo='Mensajes de WhatsApp sin entregar',
-            mensaje=f'{cantidad} mensaje(s) automático(s) quedaron sin entregarse (WhatsApp los dejó en espera). '
+            mensaje=f'{cantidad} mensaje(s) automático(s) quedaron sin entregarse (WhatsApp informó un error). '
                     'El sistema los reintenta solo. Si se repite, entrá a WhatsApp y volvé a vincular el QR.',
             enlace=URL_CONEXION_WHATSAPP,
         )

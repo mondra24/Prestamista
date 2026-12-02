@@ -4316,11 +4316,34 @@ class EnviarMensajesAutomaticosCommandTest(TestCase):
         EnvioWhatsApp.objects.filter(pk=envio.pk).update(fecha_envio=timezone.now() - timedelta(minutes=minutos))
         return envio
 
-    def test_mensaje_pendiente_pasado_el_tiempo_se_marca_fallido_y_se_reintenta(self):
+    def test_mensaje_pendiente_pasado_el_tiempo_NO_se_reenvia_solo_se_avisa(self):
+        """Regresión: el estado 'pendiente' trabado hacía que el cliente recibiera el mismo aviso 2-3 veces"""
         admin = User.objects.create_user(username='admin_ent', password='x', is_superuser=True)
         ConfiguracionMensajesAutomaticos.objects.create(pk=1, activo=True, aviso_dia_dias_semana='LMXJVSD')
         envio = self._envio_viejo()
-        with self._bridge_conectado(),              patch('core.whatsapp_bridge.obtener_estado_mensaje', return_value='pendiente'),              patch('core.whatsapp_bridge.enviar_mensaje', return_value='wamid.NUEVO') as mock_enviar:
+        with self._bridge_conectado(), \
+                patch('core.whatsapp_bridge.obtener_estado_mensaje', return_value='pendiente'), \
+                patch('core.whatsapp_bridge.enviar_mensaje', return_value='wamid.NUEVO') as mock_enviar:
+            call_command('enviar_mensajes_automaticos')
+            # una segunda corrida horaria tampoco debe reenviar
+            EnvioWhatsApp.objects.update(fecha_envio=timezone.now() - timedelta(minutes=30))
+            call_command('enviar_mensajes_automaticos')
+
+        envio.refresh_from_db()
+        self.assertTrue(envio.exitoso)
+        self.assertEqual(envio.estado_entrega, 'sin_confirmar')
+        mock_enviar.assert_not_called()
+        self.assertEqual(EnvioWhatsApp.objects.filter(cuota=self.cuota_hoy).count(), 1)
+        self.assertEqual(Notificacion.objects.filter(
+            usuario=admin, titulo='Mensajes de WhatsApp sin confirmación de entrega').count(), 1)
+
+    def test_error_explicito_de_whatsapp_se_marca_fallido_y_se_reintenta(self):
+        admin = User.objects.create_user(username='admin_ent2', password='x', is_superuser=True)
+        ConfiguracionMensajesAutomaticos.objects.create(pk=1, activo=True, aviso_dia_dias_semana='LMXJVSD')
+        envio = self._envio_viejo()
+        with self._bridge_conectado(), \
+                patch('core.whatsapp_bridge.obtener_estado_mensaje', return_value='error'), \
+                patch('core.whatsapp_bridge.enviar_mensaje', return_value='wamid.NUEVO') as mock_enviar:
             call_command('enviar_mensajes_automaticos')
 
         envio.refresh_from_db()
@@ -4329,6 +4352,20 @@ class EnviarMensajesAutomaticosCommandTest(TestCase):
         mock_enviar.assert_called_once()
         self.assertTrue(EnvioWhatsApp.objects.filter(message_id='wamid.NUEVO', exitoso=True).exists())
         self.assertTrue(Notificacion.objects.filter(usuario=admin, titulo='Mensajes de WhatsApp sin entregar').exists())
+
+    def test_timeout_al_enviar_no_se_reintenta_porque_pudo_haber_salido(self):
+        ConfiguracionMensajesAutomaticos.objects.create(pk=1, activo=True, aviso_dia_dias_semana='LMXJVSD')
+        with self._bridge_conectado(), patch(
+            'core.whatsapp_bridge.enviar_mensaje',
+            side_effect=whatsapp_bridge_module.WhatsAppBridgeTimeout('timeout')
+        ) as mock_enviar:
+            for _ in range(3):
+                EnvioWhatsApp.objects.update(fecha_envio=timezone.now() - timedelta(minutes=10))
+                call_command('enviar_mensajes_automaticos')
+        self.assertEqual(mock_enviar.call_count, 1)
+        envio = EnvioWhatsApp.objects.get(cuota=self.cuota_hoy)
+        self.assertTrue(envio.exitoso)
+        self.assertEqual(envio.estado_entrega, 'sin_confirmar')
 
     def test_mensaje_entregado_no_se_reenvia(self):
         ConfiguracionMensajesAutomaticos.objects.create(pk=1, activo=True, aviso_dia_dias_semana='LMXJVSD')

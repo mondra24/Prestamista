@@ -15,11 +15,16 @@ import os
 import requests
 
 TIMEOUT_SEGUNDOS = 10
+TIMEOUT_ENVIO_SEGUNDOS = 30  # enviar puede tardar más que consultar; si vence, el resultado es incierto
 ERROR_NO_CONECTADO = 'WhatsApp no está conectado'
 
 
 class WhatsAppBridgeError(Exception):
     """Error al hablar con el bridge de WhatsApp (no configurado, caído, o rechazó el pedido)"""
+
+
+class WhatsAppBridgeTimeout(WhatsAppBridgeError):
+    """El bridge no contestó a tiempo al enviar: el mensaje pudo haber salido igual (resultado incierto)"""
 
 
 def bridge_configurado():
@@ -89,8 +94,10 @@ def enviar_mensaje(telefono, texto):
             _url('/send'),
             headers=_headers(),
             json={'to': telefono, 'message': texto},
-            timeout=TIMEOUT_SEGUNDOS
+            timeout=TIMEOUT_ENVIO_SEGUNDOS
         )
+    except requests.ReadTimeout as e:
+        raise WhatsAppBridgeTimeout(f'sin respuesta del bridge: {e}')
     except requests.RequestException as e:
         raise WhatsAppBridgeError(f'No se pudo conectar con el bridge: {e}')
 
