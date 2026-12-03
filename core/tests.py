@@ -4353,6 +4353,23 @@ class EnviarMensajesAutomaticosCommandTest(TestCase):
         self.assertTrue(EnvioWhatsApp.objects.filter(message_id='wamid.NUEVO', exitoso=True).exists())
         self.assertTrue(Notificacion.objects.filter(usuario=admin, titulo='Mensajes de WhatsApp sin entregar').exists())
 
+    def test_si_la_base_falla_un_momento_reintenta_en_vez_de_caerse(self):
+        from django.db import OperationalError
+        ConfiguracionMensajesAutomaticos.objects.create(pk=1, activo=True, aviso_dia_dias_semana='LMXJVSD')
+        original = ConfiguracionMensajesAutomaticos.obtener
+        llamadas = {'n': 0}
+
+        def inestable():
+            llamadas['n'] += 1
+            if llamadas['n'] < 3:
+                raise OperationalError('server closed the connection unexpectedly')
+            return original()
+
+        with self._bridge_conectado(),                 patch('core.management.commands.enviar_mensajes_automaticos.time.sleep'),                 patch.object(ConfiguracionMensajesAutomaticos, 'obtener', side_effect=inestable),                 patch('core.whatsapp_bridge.enviar_mensaje', return_value='wamid.OK') as mock_enviar:
+            call_command('enviar_mensajes_automaticos')
+        self.assertEqual(llamadas['n'], 3)
+        mock_enviar.assert_called_once()
+
     def test_timeout_al_enviar_no_se_reintenta_porque_pudo_haber_salido(self):
         ConfiguracionMensajesAutomaticos.objects.create(pk=1, activo=True, aviso_dia_dias_semana='LMXJVSD')
         with self._bridge_conectado(), patch(

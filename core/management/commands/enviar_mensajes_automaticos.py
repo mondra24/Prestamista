@@ -47,6 +47,7 @@ from datetime import datetime, time as hora_del_dia, timedelta
 
 from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand
+from django.db import OperationalError, connection
 from django.db.models import Q
 from django.utils import timezone
 
@@ -70,6 +71,11 @@ MINUTOS_ESPERA_ENTREGA = 10
 ESTADOS_ENTREGA_FINALES = ('enviado', 'entregado', 'leido', 'desconocido', 'sin_entrega', 'sin_confirmar')
 
 URL_CONEXION_WHATSAPP = '/whatsapp/conexion/'
+
+# Si la base no responde al arrancar (corte puntual del proxy de Railway), se
+# reintenta antes de rendirse: la corrida horaria no debería caerse por eso.
+INTENTOS_CONEXION_BD = 4
+ESPERA_CONEXION_BD_SEGUNDOS = 15
 
 
 def hora_local_ahora():
@@ -96,7 +102,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         self.simular = options['simular']
-        config = ConfiguracionMensajesAutomaticos.obtener()
+        config = self._obtener_config_con_reintentos()
 
         if not config.activo:
             self.stdout.write('Mensajes automáticos desactivados en configuración, no se envía nada.')
@@ -153,6 +159,19 @@ class Command(BaseCommand):
 
         if fallidos:
             self._avisar_fallidos(fallidos)
+
+    def _obtener_config_con_reintentos(self):
+        for intento in range(1, INTENTOS_CONEXION_BD + 1):
+            try:
+                return ConfiguracionMensajesAutomaticos.obtener()
+            except OperationalError as e:
+                connection.close()  # descarta la conexión rota para que la próxima sea nueva
+                if intento == INTENTOS_CONEXION_BD:
+                    raise
+                self.stdout.write(self.style.WARNING(
+                    f'La base de datos no respondió (intento {intento}/{INTENTOS_CONEXION_BD}): {e}. Reintentando...'
+                ))
+                time.sleep(ESPERA_CONEXION_BD_SEGUNDOS)
 
     # ------------------------------------------------------------------ verificación de entrega
 
