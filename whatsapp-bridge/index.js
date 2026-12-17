@@ -97,6 +97,21 @@ function registrarEntrega(id, estadoNuevo) {
     }
 }
 
+// Contenido de los últimos mensajes enviados. Cuando el celular del destinatario
+// no logra descifrar un mensaje, pide un reenvío (retry receipt) y Baileys
+// necesita recuperar el contenido original vía getMessage. Sin esto el
+// mensaje queda para siempre en "Esperando el mensaje, esto puede demorar".
+const mensajesEnviados = new Map();
+const MAX_MENSAJES_ENVIADOS = 1000;
+
+function guardarMensajeEnviado(id, contenido) {
+    if (!id || !contenido) return;
+    if (mensajesEnviados.size >= MAX_MENSAJES_ENVIADOS) {
+        mensajesEnviados.delete(mensajesEnviados.keys().next().value);
+    }
+    mensajesEnviados.set(id, contenido);
+}
+
 async function abrirSocket() {
     await cargarBaileys();
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -120,6 +135,7 @@ async function abrirSocket() {
         auth: state,
         logger,
         printQRInTerminal: false,
+        getMessage: async (key) => mensajesEnviados.get(key.id),
         ...(version ? { version } : {}),
     });
 
@@ -274,6 +290,7 @@ app.post('/send', async (req, res) => {
         const resultado = await sock.sendMessage(jid, { text: message });
         const messageId = resultado && resultado.key ? resultado.key.id : null;
         registrarEntrega(messageId, 'pendiente');
+        guardarMensajeEnviado(messageId, resultado && resultado.message);
         res.json({ success: true, message_id: messageId });
     } catch (e) {
         logger.error({ err: e }, 'Error al enviar mensaje');
